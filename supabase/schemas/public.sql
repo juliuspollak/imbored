@@ -2973,6 +2973,51 @@ $$;
 
 
 --
+-- Name: circle_challenges_due_for_finalization; Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.circle_challenges_due_for_finalization(target_user uuid default null) RETURNS SETOF bigint
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+  select challenge.id
+  from public.circle_weekly_challenges challenge
+  left join lateral (
+    select max(round_item.challenge_date) as last_round
+    from public.circle_challenge_rounds round_item
+    where round_item.challenge_id=challenge.id
+  ) rounds on true
+  where challenge.closed_at is null
+    and (
+      target_user is null
+      or exists(
+        select 1
+        from public.circle_members member
+        where member.circle_id=challenge.circle_id
+          and member.user_id=target_user
+      )
+    )
+    and (
+      -- The last ranked round has passed its Circle-local grace cutoff.
+      (
+        rounds.last_round is not null
+        and public.circle_challenge_round_state(challenge.id,rounds.last_round)='final'
+      )
+      -- Rounds were never materialised for this occurrence (created through an
+      -- older client), so fall back to the scheduled Circle calendar.
+      or (
+        rounds.last_round is null
+        and public.circle_today(challenge.circle_id)
+          > challenge.week_start
+            + greatest(coalesce((select max(day_value) from unnest(challenge.active_days) as day_list(day_value)),1)-1,0)
+      )
+      -- Everyone who can still score has finished; nothing left to wait for.
+      or public.circle_challenge_all_eligible_players_complete(challenge.id)
+    );
+$$;
+
+
+--
 -- Name: finalize_circle_challenge(bigint); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2981,252 +3026,69 @@ CREATE FUNCTION public.finalize_circle_challenge(target_challenge_id bigint) RET
     SET search_path TO 'public'
     AS $$
 declare
-  challenge public.circle_weekly_challenges;
-  required_rounds integer;
-  member_count integer;
-  finisher_count integer;
-  deadline date;
-  winner_id uuid;
-  winner_stat_id bigint;
-  winner_name text;
-  circle_name text;
-  award_created bigint;
-  existing_winner uuid;
-  winning_score integer;
-  -- Named apart from the circle_weekly_challenges.loser_id column it is
-  -- written to. Sharing the name forced the UPDATE below to disambiguate with
-  -- finalize_circle_challenge.loser_id, and when that block-label reference
-  -- failed to resolve, Postgres read it as a table and raised "missing
-  -- FROM-clause entry for table finalize_circle_challenge" — taking down every
-  -- caller of finalize_due_circle_challenges() with it.
-  losing_player_id uuid;
-  loser_name text;
-  prize_label text;
+  last_round date;
+  was_closed boolean;
+  winner uuid;
 begin
-  select *
-  into challenge
-  from public.circle_weekly_challenges
-  where id=target_challenge_id
-  for update;
+  select (challenge.closed_at is not null)
+  into was_closed
+  from public.circle_weekly_challenges challenge
+  where challenge.id=target_challenge_id;
 
-  if not found then
-    return null;
-  end if;
-
-  select award.player_id
-  into existing_winner
-  from public.circle_challenge_reward_awards award
-  where award.challenge_id=challenge.id
-  order by award.awarded_at,award.id
-  limit 1;
-
-  if challenge.closed_at is not null then
-    return existing_winner;
-  end if;
-  if existing_winner is not null then
-    update public.circle_weekly_challenges
-    set closed_at=coalesce(closed_at,now()),updated_at=now()
-    where id=challenge.id;
-    return existing_winner;
-  end if;
-
-  perform public.ensure_circle_challenge_rounds(challenge.id);
-
-  select count(*),max(round_item.challenge_date)
-  into required_rounds,deadline
+  perform public.ensure_circle_challenge_rounds(target_challenge_id);
+  select max(round_item.challenge_date) into last_round
   from public.circle_challenge_rounds round_item
-  where round_item.challenge_id=challenge.id;
+  where round_item.challenge_id=target_challenge_id;
 
-  if required_rounds=0 or public.circle_challenge_round_state(challenge.id,deadline)<>'final' then return null; end if;
+  if last_round is null then return null; end if;
 
-  select count(*)
-  into member_count
-  from public.circle_members member
-  where member.circle_id=challenge.circle_id;
-
-  select count(*)
-  into finisher_count
-  from public.circle_challenge_member_totals(challenge.id) totals
-  where totals.rounds_played=required_rounds;
-
-  select totals.member_id,totals.last_stat_id,totals.challenge_score
-  into winner_id,winner_stat_id,winning_score
-  from public.circle_challenge_member_totals(challenge.id) totals
-  where totals.rounds_played>0
-  order by
-    totals.challenge_score desc,
-    totals.rounds_played desc,
-    totals.total_hints,
-    totals.total_mistakes,
-    totals.adjusted_seconds,
-    totals.finished_at,
-    totals.member_id
-  limit 1;
-
-  if winner_id is null then
-    update public.circle_weekly_challenges
-    set closed_at=now(),updated_at=now()
-    where id=challenge.id;
+  if public.circle_challenge_round_state(target_challenge_id,last_round)<>'final'
+    and not public.circle_challenge_all_eligible_players_complete(target_challenge_id)
+  then
     return null;
   end if;
 
-  insert into public.circle_challenge_reward_awards(
-    challenge_id,player_id,points
-  )
-  values(
-    challenge.id,
-    winner_id,
-    case when challenge.reward_type='points'
-      then greatest(challenge.reward_points,0)
-      else 0
-    end
-  )
-  on conflict(challenge_id,player_id) do nothing
-  returning id into award_created;
+  winner:=public.finalize_circle_challenge_after_grace(target_challenge_id);
 
-  if award_created is null then
-    update public.circle_weekly_challenges
-    set closed_at=coalesce(closed_at,now()),updated_at=now()
-    where id=challenge.id;
-    return winner_id;
+  if coalesce(was_closed,false)=false and winner is not null and exists(
+    select 1 from public.circle_weekly_challenges challenge
+    where challenge.id=target_challenge_id and challenge.closed_at is not null
+  ) then
+    perform public.notify_circle_challenge_result(target_challenge_id);
   end if;
 
-  if challenge.reward_type='points' and challenge.reward_points>0 then
-    perform public.ensure_player_progress(winner_id);
-    update public.player_progress
-    set
-      available_points=available_points+challenge.reward_points,
-      lifetime_points=lifetime_points+challenge.reward_points,
-      current_level=public.points_level(lifetime_points+challenge.reward_points),
-      updated_at=now()
-    where player_id=winner_id;
-  end if;
+  return winner;
+end $$;
 
-  insert into public.points_transactions(
-    player_id,points,reason_code,metadata,created_by
-  )
-  values(
-    winner_id,
-    case when challenge.reward_type='points'
-      then greatest(challenge.reward_points,0)
-      else 0
-    end,
-    'TEAM_CHALLENGE_WINNER',
-    jsonb_build_object(
-      'circle_id',challenge.circle_id,
-      'circle_challenge_id',challenge.id,
-      'week_start',challenge.week_start,
-      'reward_points',case when challenge.reward_type='points'
-        then greatest(challenge.reward_points,0)
-        else 0
-      end,
-      'reward_label',case when challenge.reward_type='prize'
-        then challenge.reward_label
-        else null
-      end
-    ),
-    winner_id
-  );
 
-  select coalesce(nullif(btrim(profile.name),''),'A teammate')
-  into winner_name
-  from public.profiles profile
-  where profile.id=winner_id;
+--
+-- Name: finalize_circle_challenges_for_service; Type: FUNCTION; Schema: public; Owner: -
+--
 
-  select circle.name
-  into circle_name
-  from public.circles circle
-  where circle.id=challenge.circle_id;
-
-  -- Last place decides a forfeit, and is worth recording either way so the
-  -- circle can see how the week actually finished. A one-player challenge has
-  -- no loser.
-  losing_player_id := public.circle_challenge_last_place(challenge.id);
-  if losing_player_id = winner_id then
-    losing_player_id := null;
-  end if;
-  select coalesce(nullif(btrim(profile.name),''),'Someone')
-  into loser_name
-  from public.profiles profile
-  where profile.id=losing_player_id;
-
-  prize_label := coalesce(nullif(btrim(challenge.reward_label),''),'the prize');
-
-  insert into public.direct_messages(
-    sender_id,recipient_id,body,system_generated,activity_type,source_stat_id
-  )
-  select
-    winner_id,
-    member.user_id,
-    case
-      -- A real thing the loser owes. Everyone is told who settles it with
-      -- whom, because the app cannot hand over a bathroom clean itself.
-      when challenge.reward_type='prize' and challenge.reward_goes_to='loser' and losing_player_id is not null then
-        case
-          when member.user_id=losing_player_id then
-            format(
-              '🏆 %s won %s. You finished last, so %s is on you — sort it out between you.',
-              winner_name,
-              coalesce(challenge.title,circle_name,'the circle challenge'),
-              prize_label
-            )
-          when member.user_id=winner_id then
-            format(
-              '🏆 You won %s. %s finished last and owes you %s — sort it out between you.',
-              coalesce(challenge.title,circle_name,'the circle challenge'),
-              loser_name,
-              prize_label
-            )
-          else
-            format(
-              '🏆 %s won %s. %s finished last and owes %s.',
-              winner_name,
-              coalesce(challenge.title,circle_name,'the circle challenge'),
-              loser_name,
-              prize_label
-            )
-        end
-      when member.user_id=winner_id and challenge.reward_type='points' then
-        format(
-          '🏆 You won %s and earned the %s-point winner''s prize!',
-          coalesce(challenge.title,circle_name,'the circle challenge'),
-          challenge.reward_points
-        )
-      when member.user_id=winner_id then
-        format(
-          '🏆 You won %s — your prize is %s. The circle settles this outside the app.',
-          coalesce(challenge.title,circle_name,'the circle challenge'),
-          prize_label
-        )
-      when challenge.reward_type='points' then
-        format(
-          '🏆 %s won %s and earned the %s-point winner''s prize.',
-          winner_name,
-          coalesce(challenge.title,circle_name,'the circle challenge'),
-          challenge.reward_points
-        )
-      else
-        format(
-          '🏆 %s won %s — prize: %s. The circle settles this outside the app.',
-          winner_name,
-          coalesce(challenge.title,circle_name,'the circle challenge'),
-          prize_label
-        )
-    end,
-    true,
-    'circle_challenge_winner',
-    winner_stat_id
-  from public.circle_members member
-  where member.circle_id=challenge.circle_id
-  on conflict do nothing;
-
-  update public.circle_weekly_challenges
-  set closed_at=now(),loser_id=losing_player_id,updated_at=now()
-  where id=challenge.id;
-
-  return winner_id;
-end;
-$$;
+CREATE FUNCTION public.finalize_circle_challenges_for_service() RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  item record;
+  finalized integer:=0;
+begin
+  for item in
+    select public.circle_challenges_due_for_finalization(null) as challenge_id
+  loop
+    if item.challenge_id is null then continue; end if;
+    perform public.finalize_circle_challenge(item.challenge_id);
+    if exists(
+      select 1
+      from public.circle_weekly_challenges challenge
+      where challenge.id=item.challenge_id
+        and challenge.closed_at is not null
+    ) then
+      finalized:=finalized+1;
+    end if;
+  end loop;
+  return finalized;
+end $$;
 
 
 --
@@ -3238,32 +3100,26 @@ CREATE FUNCTION public.finalize_due_circle_challenges() RETURNS integer
     SET search_path TO 'public'
     AS $$
 declare
-  due_challenge record;
-  finalised_count integer:=0;
+  item record;
+  finalized integer:=0;
 begin
-  if not public.is_approved_user(auth.uid()) then
-    return 0;
-  end if;
-
-  for due_challenge in
-    select distinct challenge.id
-    from public.circle_members membership
-    join public.circle_weekly_challenges challenge
-      on challenge.circle_id=membership.circle_id
-    where membership.user_id=auth.uid()
-      and challenge.closed_at is null
-      and public.circle_today(challenge.circle_id)>(
-        challenge.week_start+
-        (select max(day_number)-1 from unnest(challenge.active_days) day_number)
-      )
+  if not public.is_approved_user(auth.uid()) then return 0; end if;
+  for item in
+    select public.circle_challenges_due_for_finalization(auth.uid()) as challenge_id
   loop
-    perform public.finalize_circle_challenge(due_challenge.id);
-    finalised_count:=finalised_count+1;
+    if item.challenge_id is null then continue; end if;
+    perform public.finalize_circle_challenge(item.challenge_id);
+    if exists(
+      select 1
+      from public.circle_weekly_challenges challenge
+      where challenge.id=item.challenge_id
+        and challenge.closed_at is not null
+    ) then
+      finalized:=finalized+1;
+    end if;
   end loop;
-
-  return finalised_count;
-end;
-$$;
+  return finalized;
+end $$;
 
 
 --
@@ -4776,6 +4632,273 @@ $$;
 -- counted it — an approval notice that lit up the chat badge permanently and
 -- could not be opened or cleared. Admin -> Players already lists everyone
 -- waiting for approval, so the notice lives there instead.
+
+
+--
+-- Name: notify_circle_challenge_leader_change; Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_circle_challenge_leader_change() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  challenge record;
+  last_round date;
+  round_state text;
+  scored_players integer;
+  new_leader uuid;
+  new_score integer;
+  previous record;
+  leader_name text;
+  member record;
+  route jsonb;
+begin
+  if new.mode<>'challenge' or new.circle_challenge_id is null then return new; end if;
+
+  select
+    item.id,item.circle_id,item.closed_at,
+    coalesce(nullif(btrim(item.title),''),'Weekly challenge') as title
+  into challenge
+  from public.circle_weekly_challenges item
+  where item.id=new.circle_challenge_id;
+
+  if challenge.id is null or challenge.closed_at is not null then return new; end if;
+
+  select max(round_item.challenge_date) into last_round
+  from public.circle_challenge_rounds round_item
+  where round_item.challenge_id=challenge.id;
+  if last_round is null then return new; end if;
+
+  round_state:=public.circle_challenge_round_state(challenge.id,last_round);
+  if round_state not in ('open','grace') then return new; end if;
+
+  select count(*) into scored_players
+  from public.circle_challenge_member_totals(challenge.id) totals
+  where totals.rounds_played>0;
+  if scored_players<2 then return new; end if;
+
+  select totals.member_id,totals.challenge_score
+  into new_leader,new_score
+  from public.circle_challenge_member_totals(challenge.id) totals
+  where totals.rounds_played>0
+  order by
+    totals.challenge_score desc,
+    totals.rounds_played desc,
+    totals.total_hints,
+    totals.total_mistakes,
+    totals.adjusted_seconds,
+    totals.finished_at,
+    totals.member_id
+  limit 1;
+
+  if new_leader is null then return new; end if;
+
+  select watch.challenge_id,watch.leader_id,watch.leader_score
+  into previous
+  from public.circle_challenge_leader_watch watch
+  where watch.challenge_id=challenge.id
+  for update;
+
+  if not found then
+    insert into public.circle_challenge_leader_watch(challenge_id,leader_id,leader_score)
+    values(challenge.id,new_leader,new_score)
+    on conflict(challenge_id) do update
+      set leader_id=excluded.leader_id,leader_score=excluded.leader_score,updated_at=now();
+    return new;
+  end if;
+
+  if previous.leader_id is not distinct from new_leader then
+    update public.circle_challenge_leader_watch
+    set leader_score=new_score,updated_at=now()
+    where challenge_id=challenge.id;
+    return new;
+  end if;
+
+  update public.circle_challenge_leader_watch
+  set leader_id=new_leader,leader_score=new_score,updated_at=now()
+  where challenge_id=challenge.id;
+
+  select coalesce(nullif(btrim(profile.name),''),'A circlemate')
+  into leader_name
+  from public.profiles profile
+  where profile.id=new_leader;
+  -- A missing profile row must never turn the notification body into null:
+  -- notification_events.body is NOT NULL, and this runs inside the game_stats
+  -- insert so an exception here would fail the player's finished game.
+  leader_name:=coalesce(leader_name,'A circlemate');
+
+  route:=jsonb_build_object(
+    'route','circle','circleId',challenge.circle_id,'challengeId',challenge.id
+  );
+
+  for member in
+    select
+      membership.user_id,
+      coalesce(preference.competition_updates_enabled,true) as enabled
+    from public.circle_members membership
+    left join public.notification_preferences preference
+      on preference.user_id=membership.user_id
+    where membership.circle_id=challenge.circle_id
+      and membership.user_id<>new_leader
+      and membership.user_id<>new.user_id
+  loop
+    if not member.enabled then continue; end if;
+    begin
+      perform public.enqueue_notification_event(
+        -- The recipient is part of the key: one push per member per leader per
+        -- Circle-local day, so a lead that flips back and forth cannot spam.
+        'circle_leader:'||challenge.id||':'||new_leader||':'||public.circle_today(challenge.circle_id)||':'||member.user_id,
+        member.user_id,new_leader,'competition_update',
+        'New leader',leader_name||' just took the lead in '||challenge.title||'.',route
+      );
+    exception when others then
+      -- This trigger runs inside the game_stats insert, so a push outbox
+      -- problem must never fail the player's finished game.
+      raise warning 'circle leader notification skipped: %',sqlerrm;
+    end;
+  end loop;
+  return new;
+end $$;
+
+
+--
+-- Name: notify_circle_challenge_result; Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_circle_challenge_result(target_challenge_id bigint) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  challenge record;
+  winner_id uuid;
+  winner_name text;
+  member record;
+  queued integer:=0;
+  route jsonb;
+begin
+  select
+    item.id,item.circle_id,item.closed_at,
+    coalesce(nullif(btrim(item.title),''),'Weekly challenge') as title
+  into challenge
+  from public.circle_weekly_challenges item
+  where item.id=target_challenge_id;
+
+  if challenge.id is null or challenge.closed_at is null then return 0; end if;
+
+  select award.player_id
+  into winner_id
+  from public.circle_challenge_reward_awards award
+  where award.challenge_id=challenge.id
+  order by award.awarded_at,award.id
+  limit 1;
+
+  -- Nothing was awarded, so there is no result to announce.
+  if winner_id is null then return 0; end if;
+
+  select coalesce(nullif(btrim(profile.name),''),'A circlemate')
+  into winner_name
+  from public.profiles profile
+  where profile.id=winner_id;
+
+  route:=jsonb_build_object(
+    'route','circle','circleId',challenge.circle_id,'challengeId',challenge.id
+  );
+
+  for member in
+    select
+      membership.user_id,
+      coalesce(preference.circle_challenges_enabled,true) as enabled
+    from public.circle_members membership
+    left join public.notification_preferences preference
+      on preference.user_id=membership.user_id
+    where membership.circle_id=challenge.circle_id
+  loop
+    if not member.enabled then continue; end if;
+    if member.user_id=winner_id then
+      begin
+        if public.enqueue_notification_event(
+          'circle_result:'||challenge.id||':'||member.user_id,
+          member.user_id,null,'circle_challenge',
+          '🏆 You won','You finished top of '||challenge.title||'.',route
+        ) is not null then queued:=queued+1; end if;
+      exception when others then
+        -- The result is already persisted; announcing it must never undo that.
+        raise warning 'circle result notification skipped: %',sqlerrm;
+      end;
+    else
+      begin
+        if public.enqueue_notification_event(
+          'circle_result:'||challenge.id||':'||member.user_id,
+          member.user_id,winner_id,'circle_challenge',
+          'Challenge finished',coalesce(winner_name,'A circlemate')||' won '||challenge.title||'.',route
+        ) is not null then queued:=queued+1; end if;
+      exception when others then
+        -- The result is already persisted; announcing it must never undo that.
+        raise warning 'circle result notification skipped: %',sqlerrm;
+      end;
+    end if;
+  end loop;
+  return queued;
+end $$;
+
+
+--
+-- Name: notify_circle_challenge_scheduled; Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_circle_challenge_scheduled() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+declare
+  title text;
+  notification_body text;
+  member record;
+  route jsonb;
+begin
+  -- Only the current or next occurrence of the Circle is announced.
+  if new.closed_at is not null
+    or new.week_start is null
+    or new.week_start<public.circle_week_start(new.circle_id)
+    or new.week_start>public.circle_week_start(new.circle_id)+7 then
+    return new;
+  end if;
+
+  title:=coalesce(nullif(btrim(new.title),''),'Weekly challenge');
+  if new.week_start<=public.circle_today(new.circle_id) then
+    notification_body:=title||' is live now.';
+  else
+    notification_body:=title||' starts '||to_char(new.week_start,'FMDay FMDD Mon')||'.';
+  end if;
+
+  route:=jsonb_build_object(
+    'route','circle','circleId',new.circle_id,'challengeId',new.id
+  );
+
+  for member in
+    select
+      membership.user_id,
+      coalesce(preference.circle_challenges_enabled,true) as enabled
+    from public.circle_members membership
+    left join public.notification_preferences preference
+      on preference.user_id=membership.user_id
+    where membership.circle_id=new.circle_id
+  loop
+    if not member.enabled then continue; end if;
+    begin
+      perform public.enqueue_notification_event(
+        'circle_scheduled:'||new.id||':'||member.user_id,
+        member.user_id,null,'circle_challenge','New Circle challenge',notification_body,route
+      );
+    exception when others then
+      -- Scheduling a challenge must succeed even if the outbox is unhealthy.
+      raise warning 'circle schedule notification skipped: %',sqlerrm;
+    end;
+  end loop;
+  return new;
+end $$;
 
 
 --
@@ -7392,6 +7515,18 @@ CREATE TABLE public.circle_challenge_starts (
 
 
 --
+-- Name: circle_challenge_leader_watch; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.circle_challenge_leader_watch (
+    challenge_id bigint NOT NULL,
+    leader_id uuid,
+    leader_score integer,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: circle_invitations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -8753,6 +8888,20 @@ CREATE TRIGGER circle_challenge_reward_cap_trigger BEFORE INSERT OR UPDATE OF re
 
 
 --
+-- Name: circle_weekly_challenges circle_weekly_challenges_notify_scheduled; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER circle_weekly_challenges_notify_scheduled AFTER INSERT ON public.circle_weekly_challenges FOR EACH ROW EXECUTE FUNCTION public.notify_circle_challenge_scheduled();
+
+
+--
+-- Name: game_stats game_stats_notify_circle_leader_change; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER game_stats_notify_circle_leader_change AFTER INSERT ON public.game_stats FOR EACH ROW EXECUTE FUNCTION public.notify_circle_challenge_leader_change();
+
+
+--
 -- Name: game_stats game_stats_attach_reset_challenge_credit; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9691,6 +9840,12 @@ ALTER TABLE ONLY public.challenge_attempt_starts
 ALTER TABLE public.circle_challenge_starts ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: circle_challenge_leader_watch; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.circle_challenge_leader_watch ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: circle_invitations; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -10267,6 +10422,11 @@ REVOKE ALL ON FUNCTION public.challenge_benchmark_seconds(text, date) FROM PUBLI
 REVOKE ALL ON FUNCTION public.circle_challenge_daily_score(text, date, integer, integer, integer, integer, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.circle_challenge_member_totals(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.finalize_circle_challenge(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.circle_challenges_due_for_finalization(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.finalize_circle_challenges_for_service() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.notify_circle_challenge_leader_change() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.notify_circle_challenge_result(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.notify_circle_challenge_scheduled() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.get_circle_challenge_standings(bigint) FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION public.admin_reset_all_stats(text, uuid, boolean) FROM PUBLIC;

@@ -18,7 +18,10 @@ const norm=s=>s.replace(/--[^\n]*/g,"").replace(/^\s*(create or replace function
 const files=fs.readdirSync("supabase/migrations").filter(f=>f.endsWith(".sql")).sort();
 const fns=["refresh_game_time_benchmark","circle_challenge_member_totals","circle_challenge_daily_score",
   "effective_round_seconds","round_inefficiency","challenge_benchmark_profile",
-  "get_personal_challenge_standings","get_circle_challenge_standings","award_game_points"];
+  "get_personal_challenge_standings","get_circle_challenge_standings","award_game_points",
+  "circle_challenges_due_for_finalization","finalize_circle_challenge","finalize_due_circle_challenges",
+  "finalize_circle_challenges_for_service","notify_circle_challenge_result",
+  "notify_circle_challenge_leader_change","notify_circle_challenge_scheduled"];
 const rows=[];
 for(const fn of fns){
   const inSchema=bodyFrom(schema,["CREATE FUNCTION public."+fn+"("]);

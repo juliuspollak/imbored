@@ -12,6 +12,38 @@ export async function constantTimeEqual(left:string,right:string) {
   return difference===0;
 }
 
+// Scheduled lifecycle work that must happen even when nobody opens the app.
+// The worker is the only reliably scheduled job in the project, so it drives
+// Circle occurrence finalization before claiming deliveries. Each sweep is an
+// idempotent service-role RPC; a failure is logged and skipped so a missing
+// migration can never stop push delivery.
+export const ENGAGEMENT_SWEEP_RPCS=["finalize_circle_challenges_for_service"] as const;
+
+export async function runPushSweeps(
+  callRpc:(name:string)=>Promise<{ data:unknown; error:unknown }>,
+  names:readonly string[]=ENGAGEMENT_SWEEP_RPCS,
+) {
+  const results:Record<string,number>={}; const errors:string[]=[];
+  for (const name of names) {
+    try {
+      const { data, error }=await callRpc(name);
+      if (error) {
+        errors.push(name);
+        const code=error&&typeof error==="object"?(error as Record<string,unknown>).code:undefined;
+        console.error(JSON.stringify({ event:"push_sweep_error",rpc:name,code:typeof code==="string"?code:"UNKNOWN" }));
+        continue;
+      }
+      const row=Array.isArray(data)?data[0]:data;
+      results[name]=Number(typeof row==="object"&&row!==null?(row as Record<string,unknown>)[name]:row)||0;
+    } catch (caught) {
+      errors.push(name);
+      const reason=caught instanceof Error?caught.message:String(caught);
+      console.error(JSON.stringify({ event:"push_sweep_error",rpc:name,reason }));
+    }
+  }
+  return { results, errors };
+}
+
 export function classifyWorkerError(caught:unknown) {
   const reason=caught instanceof DOMException && caught.name==="TimeoutError" ? "RequestTimeout"
     : caught instanceof Error && ["InvalidRouteData","PayloadTooLarge"].includes(caught.message) ? caught.message
