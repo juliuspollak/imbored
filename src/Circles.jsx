@@ -23,6 +23,8 @@ import Card from "./components/Card.jsx";
 import TextInput from "./components/TextInput.jsx";
 import StatusBanner from "./components/StatusBanner.jsx";
 import AvatarGroup from "./components/AvatarGroup.jsx";
+import CircleResultSummary from "./components/CircleResultSummary.jsx";
+import { circleResultSummary, latestClosedOccurrences } from "./lib/circleResults.js";
 import { GAME_NAMES } from "./lib/gameBranding.jsx";
 
 
@@ -118,6 +120,7 @@ export default function Circles({ onBack, initialCircleId = null, initialChallen
   const [expandedChallengeId, setExpandedChallengeId] = useState(null);
   const [challengeEdits, setChallengeEdits] = useState({});
   const [myRewards, setMyRewards] = useState([]);
+  const [circleResults, setCircleResults] = useState({});
   const [cardMenuCircleId, setCardMenuCircleId] = useState(null);
   const hasLoadedRef = useRef(false);
   const deepLinkAppliedRef = useRef(false);
@@ -151,9 +154,10 @@ export default function Circles({ onBack, initialCircleId = null, initialChallen
         supabase.rpc("get_my_pending_circle_invitations"),
         supabase.from("circle_invitations").select("circle_id,invited_user_id,status").eq("invited_by", user.id).eq("status","pending"),
         supabase.from("circle_weekly_challenges").select("*").gte("week_start", currentMondayString()).is("closed_at", null).order("week_start").order("created_at"),
+        supabase.rpc("get_my_circle_challenge_history", { history_limit_in:20 }),
       ]);
-      const [circlesResult,profilesResult,membersResult,requestsResult,challengesResult,rosterResult,blocksResult,invitationsResult,sentInvitationsResult,scheduledResult] = results;
-      const criticalError = circlesResult.error || membersResult.error || challengesResult.error || rosterResult.error || scheduledResult.error;
+      const [circlesResult,profilesResult,membersResult,requestsResult,challengesResult,rosterResult,blocksResult,invitationsResult,sentInvitationsResult,scheduledResult,historyResult] = results;
+      const criticalError = circlesResult.error || membersResult.error || challengesResult.error || rosterResult.error || scheduledResult.error || historyResult.error;
       if (criticalError) setLoadError(criticalError.message || "Some circle details could not be loaded.");
       const challenges = challengesResult.data || [];
       const mergedMembers = new Map();
@@ -221,6 +225,15 @@ export default function Circles({ onBack, initialCircleId = null, initialChallen
         });
         return next;
       });
+      // Last finished week per Circle, with the winner's final score from the
+      // server standings the award was based on. A winner is only ever shown
+      // once the occurrence is closed and has an award row.
+      const closedOccurrences = latestClosedOccurrences(historyResult.data || []).filter((item) => item.winner_id);
+      const resultEntries = await Promise.all(closedOccurrences.map(async (item) => {
+        const { data: standings, error } = await supabase.rpc("get_circle_challenge_standings", { target_challenge_id:item.challenge_id });
+        return [String(item.circle_id), error ? null : circleResultSummary(item, standings || [])];
+      }));
+      setCircleResults(Object.fromEntries(resultEntries.filter(([, summary]) => summary)));
       hasLoadedRef.current = true;
     } catch (error) {
       setLoadError(error?.message || "Circles could not be loaded.");
@@ -677,6 +690,7 @@ export default function Circles({ onBack, initialCircleId = null, initialChallen
                             : `${roster.length} member${roster.length === 1 ? "" : "s"}`}
                         </span>
                       </div>
+                      {circleResults[String(circle.id)] && <CircleResultSummary compact summary={circleResults[String(circle.id)]} userId={user?.id} weekLabel={formatChallengeWeek(circleResults[String(circle.id)].weekStart)} />}
                       </div>
                     </div>
                     {manager ? (
@@ -789,6 +803,8 @@ export default function Circles({ onBack, initialCircleId = null, initialChallen
                       <div style={{ fontSize: "var(--text-caption-size)", color: "var(--color-text-secondary)" }}>{visibleChallenges.length} challenge{visibleChallenges.length === 1 ? "" : "s"} scheduled</div>
                     </div>
                   </div>
+
+                  {circleResults[String(rosterCircle.id)] && <div style={{ marginBottom:"var(--space-3)", borderRadius:"var(--radius-md)", background:"var(--color-warning-bg)", border:"1px solid var(--color-warning-border)" }}><CircleResultSummary summary={circleResults[String(rosterCircle.id)]} userId={user?.id} weekLabel={formatChallengeWeek(circleResults[String(rosterCircle.id)].weekStart)} /></div>}
 
                   {visibleChallenges.length === 0 && (
                     <div style={{ borderRadius: "var(--radius-md)", padding: "var(--space-4)", textAlign: "center", background: "var(--color-surface-elevated)" }}>

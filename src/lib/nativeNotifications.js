@@ -2,12 +2,20 @@ import { PushNotifications } from "@capacitor/push-notifications";
 import { LocalNotifications } from "@capacitor/local-notifications";
 import { isNativePlatform } from "./platform.js";
 import { supabase, supabaseReady } from "./supabase.js";
-import { catchupReminderIdForDate, localCalendarDate, planDailyReminders, reminderHorizonEnd, reminderIdForDate } from "./notificationSchedule.js";
+import { addCalendarDays, calendarDateInZone, planDailyReminders, reminderHorizonEnd } from "./notificationSchedule.js";
 import { notificationNavigation } from "./notificationNavigation.js";
 import { hasReminderTimezoneChanged } from "./notificationTimezone.js";
+import { GAME_NAMES } from "./gameBranding.jsx";
 
 const INSTALLATION_KEY = "imbored-native-installation-id";
+// Kept as-is on purpose: devices already carrying scheduled reminders use this
+// kind, and renaming it would strand them as un-cancellable notifications. It
+// covers the Circle and personal daily reminders both.
 const LOCAL_REMINDER_KIND = "circle-daily-reminder";
+// Mirrors Home.jsx's GAME_META challenge defaults for a database that has not
+// been configured through the admin screen yet, so the reminder never offers a
+// game the app would not show as a daily game today.
+const PERSONAL_DEFAULT_GAMES = ["hive", "binary", "gridly", "minisudoku", "geo", "zoom"];
 const REMINDER_TIMEZONE_KEY_PREFIX = "imbored-reminder-timezone";
 let activeUserId = null;
 let listenersPromise = null;
@@ -182,18 +190,90 @@ async function cancelDailyChallengeReminders() {
   }
 }
 
+// Cancels every reminder that belongs to a calendar date: the Circle routine
+// reminder, the personal daily-game reminder and any catch-up for a round that
+// day. The calendar date is carried on the notification so this works without
+// knowing which id range each kind used.
 async function cancelDailyReminderForDate(dateString) {
   if (!isNativePlatform() || !dateString) return;
   try {
-    const ids = new Set([reminderIdForDate(dateString), catchupReminderIdForDate(dateString)]);
     const pending = await LocalNotifications.getPending();
     const reminders = pending.notifications
-      .filter((item) => ids.has(item.id) && item.extra?.kind === LOCAL_REMINDER_KIND)
+      .filter((item) => item.extra?.kind === LOCAL_REMINDER_KIND && String(item.extra?.challengeDate) === String(dateString))
       .map((item) => ({ id:item.id }));
     if (reminders.length) await LocalNotifications.cancel({ notifications:reminders });
   } catch (error) {
     console.error("Unable to cancel the completed challenge reminder:", error);
   }
+}
+
+// The games the app offers as personal daily games today, mirroring Home.jsx:
+// a game_config row decides, and a game without one keeps its built-in default.
+function personalEligibleGames(configRows = []) {
+  const byId = new Map((configRows || []).map((row) => [row.game_id, row]));
+  const ids = [...new Set([...PERSONAL_DEFAULT_GAMES, ...byId.keys()])];
+  return ids
+    .filter((id) => {
+      const row = byId.get(id);
+      return row ? (row.available && row.challenge_enabled) : PERSONAL_DEFAULT_GAMES.includes(id);
+    })
+    .sort((left, right) => {
+      const leftOrder = byId.get(left)?.sort_order ?? PERSONAL_DEFAULT_GAMES.indexOf(left);
+      const rightOrder = byId.get(right)?.sort_order ?? PERSONAL_DEFAULT_GAMES.indexOf(right);
+      return leftOrder - rightOrder;
+    })
+    .map((id) => ({ id, name:GAME_NAMES[id] || id }));
+}
+
+// Everything the reminder plan needs comes from the server's own authorities:
+// the Circle's timezone and per-round state/cutoff for Circle rounds, and the
+// player's profile timezone for personal daily games. No device-local date is
+// used to decide whether something is still playable.
+async function loadReminderPlanInputs(userId) {
+  const now = new Date();
+  const [{ data:profile, error:profileError }, { data:configRows }, { data:activeChallenges, error:activeError }, { data:graceChallenges, error:graceError }] = await Promise.all([
+    supabase.from("profiles").select("timezone").eq("id", userId).maybeSingle(),
+    supabase.from("game_config").select("game_id,available,challenge_enabled,sort_order"),
+    supabase.rpc("get_my_active_circle_challenges"),
+    supabase.rpc("get_my_grace_circle_challenges"),
+  ]);
+  if (profileError || activeError || graceError) return { error:profileError || activeError || graceError };
+  const playerTimeZone = profile?.timezone || "Australia/Sydney";
+  const playerToday = calendarDateInZone(now, playerTimeZone);
+  const through = reminderHorizonEnd(playerToday);
+  const challenges = [...(activeChallenges || []), ...(graceChallenges || [])]
+    .filter((item, index, all) => all.findIndex((candidate) => String(candidate.challenge_id) === String(item.challenge_id)) === index);
+  const circleIds = [...new Set(challenges.map((item) => Number(item.circle_id)))];
+  const [{ data:circleRows }, { data:completed, error:completedError }] = await Promise.all([
+    circleIds.length ? supabase.from("circles").select("id,timezone").in("id", circleIds) : Promise.resolve({ data:[] }),
+    supabase.from("game_stats").select("circle_challenge_id,challenge_date").eq("user_id", userId).not("circle_challenge_id", "is", null).gte("challenge_date", addCalendarDays(playerToday, -2)).lte("challenge_date", through),
+  ]);
+  if (completedError) return { error:completedError };
+  const { data:personalRows, error:personalError } = await supabase.from("game_stats").select("game,challenge_date").eq("user_id", userId).eq("mode", "challenge").is("circle_challenge_id", null).gte("challenge_date", playerToday).lte("challenge_date", through);
+  if (personalError) return { error:personalError };
+  const timeZoneByCircle = new Map((circleRows || []).map((row) => [Number(row.id), row.timezone]));
+  const statesByChallenge = await Promise.all(challenges.map(async (challenge) => {
+    const { data:rounds, error } = await supabase.rpc("get_my_circle_challenge_round_states", { target_challenge_id:challenge.challenge_id });
+    // A round whose state could not be read is left out rather than guessed at.
+    return error ? [] : (rounds || []).map((round) => ({
+      challenge_id:challenge.challenge_id,
+      circle_id:challenge.circle_id,
+      challenge_date:round.challenge_date,
+      game:round.game,
+      title:challenge.challenge_title,
+      time_zone:timeZoneByCircle.get(Number(challenge.circle_id)) || null,
+      round_state:round.round_state,
+      closes_at:round.closes_at,
+    }));
+  }));
+  return {
+    now,
+    playerTimeZone,
+    rounds:statesByChallenge.flat(),
+    completed:completed || [],
+    personalGames:personalEligibleGames(configRows),
+    personalCompleted:personalRows || [],
+  };
 }
 
 async function syncDailyChallengeReminders(userId, preferences) {
@@ -206,67 +286,34 @@ async function syncDailyChallengeReminders(userId, preferences) {
   }
   const permission = await LocalNotifications.checkPermissions();
   if (permission.display !== "granted") return;
-  const now = new Date();
-  // Yesterday is included so a missed round can still be caught up: ranked play
-  // for a round stays open until (round date + 2) Circle-local midnight.
-  const since = localCalendarDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
-  const through = reminderHorizonEnd();
-  const [{ data:rounds, error:roundError }, { data:completed, error:completedError }] = await Promise.all([
-    supabase.from("circle_challenge_rounds").select("challenge_id,challenge_date,game").gte("challenge_date", since).lte("challenge_date", through).order("challenge_date"),
-    supabase.from("game_stats").select("circle_challenge_id,challenge_date").eq("user_id", userId).not("circle_challenge_id", "is", null).gte("challenge_date", since),
-  ]);
-  if (roundError || completedError) {
-    console.error("Unable to refresh daily challenge reminders:", roundError?.message || completedError?.message);
+  const inputs = await loadReminderPlanInputs(userId);
+  if (inputs.error) {
+    console.error("Unable to refresh daily challenge reminders:", inputs.error.message || inputs.error);
     return;
   }
-  const challengeIds = [...new Set((rounds || []).map((item) => item.challenge_id))];
-  if (!challengeIds.length) {
-    if (syncVersion === reminderSyncVersion) {
-      await cancelDailyChallengeReminders();
-      rememberReminderTimezone(userId);
-    }
-    return;
-  }
-  const { data:challenges, error:challengeError } = await supabase.from("circle_weekly_challenges").select("id,circle_id,title,closed_at").in("id", challengeIds).is("closed_at", null);
-  if (challengeError) {
-    console.error("Unable to refresh daily challenge reminders:", challengeError.message);
-    return;
-  }
-  const challengeById = new Map((challenges || []).map((item) => [Number(item.id), item]));
-  const eligibleRounds = (rounds || []).filter((item) => challengeById.has(Number(item.challenge_id)));
-  const completedRows = completed || [];
-  const { reminders, catchups } = planDailyReminders({ rounds:eligibleRounds, completed:completedRows, period:preferences.daily_reminder_period, now });
+  const { notifications } = planDailyReminders({
+    rounds:inputs.rounds,
+    completed:inputs.completed,
+    period:preferences.daily_reminder_period,
+    now:inputs.now,
+    playerTimeZone:inputs.playerTimeZone,
+    personalGames:inputs.personalGames,
+    personalCompleted:inputs.personalCompleted,
+    deviceTimeZone:currentTimezone(),
+  });
   if (syncVersion !== reminderSyncVersion) return;
   await cancelDailyChallengeReminders();
-  if (!reminders.length && !catchups.length) {
+  if (!notifications.length) {
     rememberReminderTimezone(userId);
     return;
   }
-  await LocalNotifications.schedule({ notifications:[
-    ...reminders.map((item) => {
-      const challenge = challengeById.get(Number(item.round.challenge_id));
-      const missed = item.missedCount > 0;
-      return {
-        id:item.id,
-        title:"Today’s Circle challenge",
-        body:`${challenge?.title ? `${challenge.title} is ready to play.` : "Your Circle challenge is ready to play."}${missed ? " Yesterday’s round is still ranked until midnight." : ""}`,
-        schedule:{ at:item.at, allowWhileIdle:true },
-        extra:{ kind:LOCAL_REMINDER_KIND, route:"daily_challenge", circleId:challenge?.circle_id, challengeId:item.round.challenge_id, challengeDate:item.date },
-      };
-    }),
-    ...catchups.map((item) => {
-      const challenge = challengeById.get(Number(item.round.challenge_id));
-      return {
-        id:item.id,
-        title:"Last chance",
-        body:challenge?.title
-          ? `You missed yesterday in ${challenge.title}. Ranked play closes at midnight.`
-          : "You missed yesterday’s round. Ranked play closes at midnight.",
-        schedule:{ at:item.at, allowWhileIdle:true },
-        extra:{ kind:LOCAL_REMINDER_KIND, route:"daily_challenge", circleId:challenge?.circle_id, challengeId:item.round.challenge_id, challengeDate:item.date },
-      };
-    }),
-  ] });
+  await LocalNotifications.schedule({ notifications:notifications.map((item) => ({
+    id:item.id,
+    title:item.title,
+    body:item.body,
+    schedule:{ at:item.at, allowWhileIdle:true },
+    extra:{ kind:LOCAL_REMINDER_KIND, ...item.extra },
+  })) });
   rememberReminderTimezone(userId);
 }
 

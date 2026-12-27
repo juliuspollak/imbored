@@ -76,15 +76,22 @@ begin
     select public.circle_challenges_due_for_finalization(null) as challenge_id
   loop
     if item.challenge_id is null then continue; end if;
-    perform public.finalize_circle_challenge(item.challenge_id);
-    if exists(
-      select 1
-      from public.circle_weekly_challenges challenge
-      where challenge.id=item.challenge_id
-        and challenge.closed_at is not null
-    ) then
-      finalized:=finalized+1;
-    end if;
+    begin
+      perform public.finalize_circle_challenge(item.challenge_id);
+      if exists(
+        select 1
+        from public.circle_weekly_challenges challenge
+        where challenge.id=item.challenge_id
+          and challenge.closed_at is not null
+      ) then
+        finalized:=finalized+1;
+      end if;
+    exception when others then
+      -- One occurrence that cannot be closed must never stop the rest of the
+      -- sweep: the worker claims deliveries after this loop, so an aborted
+      -- sweep would also hold back unrelated pushes.
+      raise warning 'circle finalization sweep skipped challenge %: %',item.challenge_id,sqlerrm;
+    end;
   end loop;
   return finalized;
 end $$;
@@ -106,15 +113,21 @@ begin
     select public.circle_challenges_due_for_finalization(auth.uid()) as challenge_id
   loop
     if item.challenge_id is null then continue; end if;
-    perform public.finalize_circle_challenge(item.challenge_id);
-    if exists(
-      select 1
-      from public.circle_weekly_challenges challenge
-      where challenge.id=item.challenge_id
-        and challenge.closed_at is not null
-    ) then
-      finalized:=finalized+1;
-    end if;
+    begin
+      perform public.finalize_circle_challenge(item.challenge_id);
+      if exists(
+        select 1
+        from public.circle_weekly_challenges challenge
+        where challenge.id=item.challenge_id
+          and challenge.closed_at is not null
+      ) then
+        finalized:=finalized+1;
+      end if;
+    exception when others then
+      -- get_my_circle_challenge_lifecycle() and the history RPC run this first;
+      -- one broken occurrence must not take those screens down with it.
+      raise warning 'circle finalization skipped challenge %: %',item.challenge_id,sqlerrm;
+    end;
   end loop;
   return finalized;
 end $$;
@@ -239,7 +252,14 @@ begin
     select 1 from public.circle_weekly_challenges challenge
     where challenge.id=target_challenge_id and challenge.closed_at is not null
   ) then
-    perform public.notify_circle_challenge_result(target_challenge_id);
+    -- The week is closed and the prize is awarded by this point. Announcing it
+    -- is best-effort: a failing outbox must never roll the close back for the
+    -- member RPCs that call this finalizer synchronously.
+    begin
+      perform public.notify_circle_challenge_result(target_challenge_id);
+    exception when others then
+      raise warning 'circle result notification skipped: %',sqlerrm;
+    end;
   end if;
 
   return winner;
@@ -247,8 +267,11 @@ end $$;
 revoke all on function public.finalize_circle_challenge(bigint) from public,anon,authenticated;
 
 -- Close whatever is already overdue so winners become visible immediately after
--- this migration is applied. Bounded to the last 7 days so a dormant Circle's
--- older history is not back-filled with push notifications.
+-- this migration is applied. This deliberately calls the mature finalizer
+-- directly rather than the notifying wrapper: a week that ended while nobody
+-- was looking still needs its winner recorded and its standings closed, but it
+-- must not replay "you won / someone won" pushes for history the Circle has
+-- already moved past. Bounded to the last 7 days as a second guard.
 do $$
 declare
   item record;
@@ -262,7 +285,7 @@ begin
       and round_item.challenge_date>=current_date-7
       and challenge.id in (select public.circle_challenges_due_for_finalization(null))
   loop
-    perform public.finalize_circle_challenge(item.id);
+    perform public.finalize_circle_challenge_after_grace(item.id);
   end loop;
 end $$;
 
@@ -317,6 +340,25 @@ begin
   round_state:=public.circle_challenge_round_state(challenge.id,last_round);
   if round_state not in ('open','grace') then return new; end if;
 
+  -- Everything from here on is best-effort: this trigger runs inside the
+  -- game_stats insert that saves a finished game, so no failure below — lock,
+  -- ranking or outbox — may abort the player's result.
+  begin
+
+  -- Take the per-occurrence lock before any total is read. game_stats rows for
+  -- one occurrence arrive from several players at once; without the lock two
+  -- simultaneous results would each rank a snapshot that cannot see the other's
+  -- row, and the second would overwrite the first's real lead with a stale one.
+  insert into public.circle_challenge_leader_watch(challenge_id)
+  values(challenge.id)
+  on conflict(challenge_id) do nothing;
+
+  select watch.challenge_id,watch.leader_id,watch.leader_score
+  into previous
+  from public.circle_challenge_leader_watch watch
+  where watch.challenge_id=challenge.id
+  for update;
+
   select count(*) into scored_players
   from public.circle_challenge_member_totals(challenge.id) totals
   where totals.rounds_played>0;
@@ -338,17 +380,11 @@ begin
 
   if new_leader is null then return new; end if;
 
-  select watch.challenge_id,watch.leader_id,watch.leader_score
-  into previous
-  from public.circle_challenge_leader_watch watch
-  where watch.challenge_id=challenge.id
-  for update;
-
-  if not found then
-    insert into public.circle_challenge_leader_watch(challenge_id,leader_id,leader_score)
-    values(challenge.id,new_leader,new_score)
-    on conflict(challenge_id) do update
-      set leader_id=excluded.leader_id,leader_score=excluded.leader_score,updated_at=now();
+  if previous.leader_id is null then
+    -- The first scored result of an occurrence records the lead silently.
+    update public.circle_challenge_leader_watch
+    set leader_id=new_leader,leader_score=new_score,updated_at=now()
+    where challenge_id=challenge.id;
     return new;
   end if;
 
@@ -402,6 +438,10 @@ begin
       raise warning 'circle leader notification skipped: %',sqlerrm;
     end;
   end loop;
+  exception when others then
+    -- Never let a ranking or outbox failure roll back the player's finished game.
+    raise warning 'circle leader change skipped: %',sqlerrm;
+  end;
   return new;
 end $$;
 revoke all on function public.notify_circle_challenge_leader_change() from public,anon,authenticated;

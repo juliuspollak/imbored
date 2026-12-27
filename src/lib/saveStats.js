@@ -79,7 +79,11 @@ export async function saveStats({ userId, game, dayIndex, seconds, mistakes, hin
       return { alreadyPlayed: true };
     }
     if (data?.id) {
-      if (data.circle_challenge_id && data.challenge_date) {
+      if (data.challenge_date) {
+        // Personal and Circle daily games both own a reminder for that date.
+        // Cancelling it now is immediate; the broadcast makes App.jsx re-plan
+        // the whole horizon, which restores whatever is still outstanding
+        // (another game, or a Circle round folded into the same slot).
         void cancelDailyReminderForDate(data.challenge_date);
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("imbored:challenge-completed"));
       }
