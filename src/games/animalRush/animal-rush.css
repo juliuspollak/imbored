@@ -33,6 +33,15 @@
 .rush-shell {
   width: min(100%, 430px);
   min-height: 100svh;
+  /* The native shell stops the document scrolling while a game is open
+     (body.native-game-scroll-lock), so this screen has to own its scrolling
+     the same way Zoom's bounded inner scroller does. The lobby and the
+     finished screen grow with the number of players: with four players the
+     Start button sat below the fold with nothing able to scroll to it. */
+  max-height: 100svh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   margin: 0 auto;
   /* The bottom inset was already handled; the top one was not, so on a
      notched phone the score row sat under the status bar. */
@@ -40,11 +49,71 @@
     max(22px, var(--safe-bottom, 0px));
 }
 
+/* The live stage is laid out for the viewport it fits, and a stage that
+   scrolls would slide the cards out from under the player's finger mid-round. */
+.rush-shell--play {
+  max-height: none;
+  overflow-y: visible;
+}
+
+/* Screens whose primary action has to stay reachable whatever the room size:
+   the shell becomes a column so the action bar can be pinned to its bottom
+   edge and own the home-indicator inset. */
+.rush-shell--action-bar {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+
 .rush-panel {
   border: 1px solid var(--rush-border);
   border-radius: var(--radius-xl);
   background: var(--rush-panel);
   box-shadow: var(--rush-panel-shadow);
+}
+
+/* ---- Lobby / finished chrome ---- */
+
+/* Pinned to the bottom of the scrollport so Start match, Play again and the
+   error that comes back from the server stay on screen however many players
+   joined. The bar owns the home-indicator inset because the shell it sits in
+   has no bottom padding of its own. */
+.rush-lobby-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  margin-top: auto;
+  padding: 10px 0 max(var(--space-5), var(--safe-bottom, 0px));
+  background: var(--rush-bg);
+}
+
+/* Six seats are two columns of three instead of a 360px stack that pushed the
+   Start button past the bottom of the phone. */
+.rush-lobby-players {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.rush-lobby-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+/* Keeps Invite on the right edge both beside the code and once the row wraps
+   on a very narrow phone. */
+.rush-lobby-code .rush-secondary {
+  margin-left: auto;
+}
+
+/* The code shares its row with the invite button here, so it cannot use the
+   full-width size the old centred stack had. */
+.rush-lobby-code .rush-code {
+  font-size: clamp(26px, 9vw, 38px);
+  line-height: 1.15;
 }
 
 .rush-kicker {

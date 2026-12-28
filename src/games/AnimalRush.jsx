@@ -124,7 +124,7 @@ function ColourModeSelector({ value, onChange, disabled = false, label = "Animal
   );
 }
 
-function PlayerRow({ player, currentUserId, winnerId, synchronised }) {
+function PlayerRow({ player, currentUserId, winnerId }) {
   const isYou = player.user_id === currentUserId;
   const isWinner = player.user_id === winnerId;
   return (
@@ -139,14 +139,9 @@ function PlayerRow({ player, currentUserId, winnerId, synchronised }) {
             ? "Left the room"
             : player.eliminated
               ? "Eliminated"
-              : typeof synchronised === "boolean"
-                ? synchronised ? "Synchronised" : "Synchronising device…"
-                : `${player.rounds_won || 0} rounds won`}
+              : `${player.rounds_won || 0} rounds won`}
         </small>
       </span>
-      {typeof synchronised === "boolean" && (
-        <span className="rush-sync-dot" data-ready={synchronised} aria-hidden="true" />
-      )}
       {isWinner && <Trophy size={16} color="var(--color-warning-gold)" />}
       <span className="rush-token rush-token--shield"><Shield size={11} />{player.safety_cards || 0}</span>
       <span className="rush-token rush-token--card"><span>◆</span>{player.won_cards || 0}</span>
@@ -154,8 +149,12 @@ function PlayerRow({ player, currentUserId, winnerId, synchronised }) {
   );
 }
 
-function PlayerChip({ player, currentUserId, roundWinnerId = null }) {
+function PlayerChip({ player, currentUserId, roundWinnerId = null, synchronised }) {
   const wonRound = !!roundWinnerId && player.user_id === roundWinnerId;
+  // The lobby reports who is still syncing instead of card counts, which mean
+  // nothing before the first round.
+  const showsSync = typeof synchronised === "boolean";
+  const isYou = player.user_id === currentUserId;
   return (
     <div
       className="rush-player-chip"
@@ -164,9 +163,18 @@ function PlayerChip({ player, currentUserId, roundWinnerId = null }) {
     >
       <span className="rush-player-chip__avatar">{wonRound ? "🏆" : (player.player_icon || "🙂")}</span>
       <strong className="truncate text-[10px]">
-        {player.user_id === currentUserId ? "You" : player.player_name}
+        {isYou && !showsSync ? "You" : `${player.player_name}${isYou ? " · You" : ""}`}
       </strong>
-      <span className="rush-player-chip__score">🛡{player.safety_cards || 0} · ◆{player.won_cards || 0}</span>
+      {showsSync ? (
+        <span
+          className="rush-sync-dot"
+          data-ready={synchronised}
+          role="img"
+          aria-label={synchronised ? "Synchronised" : "Synchronising device"}
+        />
+      ) : (
+        <span className="rush-player-chip__score">🛡{player.safety_cards || 0} · ◆{player.won_cards || 0}</span>
+      )}
     </div>
   );
 }
@@ -757,7 +765,7 @@ export default function AnimalRush({ onExit }) {
   if (room.status === "lobby") {
     return (
       <div className="animal-rush">
-        <main className="rush-shell">
+        <main className="rush-shell rush-shell--action-bar">
           <div className="mb-3 flex items-center justify-between">
             <GameHomeButton onClick={leaveRoom} />
             <span aria-hidden="true" style={{ width:36, height:36 }} />
@@ -765,13 +773,16 @@ export default function AnimalRush({ onExit }) {
               <LogOut size={15} /> Leave
             </button>
           </div>
-          <section className="rush-panel p-6 text-center">
+          {/* Code and invite share a row so the players list gets the height. */}
+          <section className="rush-panel p-4">
             <p className="rush-kicker">Room ready</p>
-            <p className="rush-code mt-2">{room.code}</p>
+            <div className="rush-lobby-code mt-2">
+              <p className="rush-code">{room.code}</p>
+              <button type="button" className="rush-secondary shrink-0" onClick={shareRoom} aria-label="Invite players">
+                {navigator.share ? <Share2 size={15} /> : <Copy size={15} />} Invite
+              </button>
+            </div>
             <p className="rush-muted mt-1 text-xs">Share this code with players on their phones or iPads.</p>
-            <button type="button" className="rush-secondary mt-4" onClick={shareRoom}>
-              {navigator.share ? <Share2 size={15} /> : <Copy size={15} />} Invite players
-            </button>
           </section>
 
           <section className="rush-panel mt-4 p-4">
@@ -779,9 +790,9 @@ export default function AnimalRush({ onExit }) {
               <strong className="text-sm">Players</strong>
               <span className="rush-muted text-xs">{lobbyPlayers.length}/6</span>
             </div>
-            <div className="space-y-2">
+            <div className="rush-lobby-players">
               {lobbyPlayers.map((player) => (
-                <PlayerRow
+                <PlayerChip
                   key={player.user_id}
                   player={player}
                   currentUserId={user?.id}
@@ -806,16 +817,19 @@ export default function AnimalRush({ onExit }) {
               disabled={!isHost || !!working}
               label={isHost ? "Animal colours" : "Host-selected colours"}
             />
+          </section>
+
+          <div className="rush-lobby-actions">
             {isHost ? (
-              <button type="button" className="rush-primary mt-4 w-full" onClick={startGame} disabled={!allPlayersReady || !!working}>
+              <button type="button" className="rush-primary w-full" onClick={startGame} disabled={!allPlayersReady || !!working}>
                 {working === "start" ? <Loader2 className="animate-spin" size={17} /> : <Play size={17} fill="currentColor" />}
                 {allPlayersReady ? "Start match" : "Waiting for synced devices"}
               </button>
             ) : (
-              <p className="rush-muted mt-4 text-center text-xs">The room creator will start the match.</p>
+              <p className="rush-muted text-center text-xs">The room creator will start the match.</p>
             )}
-            {message && <p className="rush-error mt-4">{message}</p>}
-          </section>
+            {message && <p className="rush-error mt-3">{message}</p>}
+          </div>
         </main>
       </div>
     );
@@ -824,7 +838,7 @@ export default function AnimalRush({ onExit }) {
   if (room.status === "finished") {
     return (
       <div className="animal-rush">
-        <main className="rush-shell">
+        <main className="rush-shell rush-shell--action-bar">
           <GameHomeButton onClick={leaveRoom} />
           <section className="rush-panel p-6 text-center">
             <span className="rush-icon-panel rush-icon-panel--gold mx-auto grid h-16 w-16 place-items-center rounded-3xl">
@@ -842,21 +856,24 @@ export default function AnimalRush({ onExit }) {
                 <PlayerRow key={player.user_id} player={player} currentUserId={user?.id} winnerId={room.winner_user_id} />
               ))}
             </div>
+          </section>
+
+          <div className="rush-lobby-actions">
             {isHost ? (
-              <button type="button" className="rush-primary mt-4 w-full" onClick={rematch} disabled={!!working}>
+              <button type="button" className="rush-primary w-full" onClick={rematch} disabled={!!working}>
                 {working === "rematch" ? <Loader2 className="animate-spin" size={17} /> : <RotateCcw size={17} />}
                 Play again
               </button>
             ) : (
-              <p className="rush-muted mt-4 text-center text-xs">
+              <p className="rush-muted text-center text-xs">
                 Stick around and you'll rejoin automatically if {hostPlayer?.player_name || "the room creator"} starts a rematch — or leave whenever you like.
               </p>
             )}
             <button type="button" className="rush-secondary mt-3 w-full" onClick={leaveRoom}>
               Leave room
             </button>
-            {message && <p className="rush-error mt-4">{message}</p>}
-          </section>
+            {message && <p className="rush-error mt-3">{message}</p>}
+          </div>
         </main>
       </div>
     );

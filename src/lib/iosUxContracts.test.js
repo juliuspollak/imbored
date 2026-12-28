@@ -40,6 +40,43 @@ test("Zoom provides a bounded inner scroller and safe sticky answer controls", (
   assert.match(zoom, /padding-bottom: max\(var\(--space-2\), var\(--safe-bottom\)\)/);
 });
 
+test("Animal Rush keeps its lobby and result actions reachable on a phone", () => {
+  const css = source("../games/animalRush/animal-rush.css");
+  const game = source("../games/AnimalRush.jsx");
+  const between = (from, to) => {
+    const start = game.indexOf(from);
+    const end = game.indexOf(to, start);
+    return start >= 0 && end > start ? game.slice(start, end) : "";
+  };
+  const lobby = between('if (room.status === "lobby")', 'if (room.status === "finished")');
+  const finished = between('if (room.status === "finished")', "const targetAnimal = animalById");
+
+  // The native shell locks document scrolling while a game is open, so a
+  // screen taller than the phone has to scroll itself.
+  assert.match(css, /\.rush-shell \{[\s\S]*?max-height: 100svh/);
+  assert.match(css, /\.rush-shell \{[\s\S]*?overflow-y: auto/);
+  // The live stage keeps fitting the viewport: a stage that scrolled would
+  // slide the cards out from under the player's finger mid-round.
+  assert.match(css, /\.rush-shell--play \{[\s\S]*?overflow-y: visible/);
+  // Start match and Play again stay pinned to the bottom of the scrollport
+  // however many players joined, and own the home-indicator inset.
+  assert.match(css, /\.rush-shell--action-bar \{[\s\S]*?display: flex/);
+  assert.match(css, /\.rush-shell--action-bar \{[\s\S]*?padding-bottom: 0/);
+  assert.match(css, /\.rush-lobby-actions \{[\s\S]*?position: sticky/);
+  assert.match(css, /\.rush-lobby-actions \{[\s\S]*?bottom: 0/);
+  assert.match(css, /\.rush-lobby-actions \{[\s\S]*?padding: [^;]*var\(--safe-bottom, 0px\)/);
+  // Six seats are two columns of three rather than a stack that pushes the
+  // action past the bottom of the screen.
+  assert.match(css, /\.rush-lobby-players \{[\s\S]*?grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+
+  assert.match(lobby, /className="rush-shell rush-shell--action-bar"/);
+  assert.match(lobby, /className="rush-lobby-actions"[\s\S]*onClick=\{startGame\}/);
+  assert.match(lobby, /className="rush-lobby-players"/);
+  assert.match(lobby, /className="rush-lobby-code mt-2"[\s\S]*room\.code/);
+  assert.match(finished, /className="rush-shell rush-shell--action-bar"/);
+  assert.match(finished, /className="rush-lobby-actions"[\s\S]*onClick=\{rematch\}/);
+});
+
 test("Twist is the customer-facing name across app and server message contracts", () => {
   const branding = source("./gameBranding.jsx");
   const displayNames = source("./gameDisplayName.js");
