@@ -283,6 +283,9 @@ function AppShell() {
     let cleanup = () => {};
     function navigateFromNotification(event) {
       if (event.detail?.screen === "circles") openCircles({ circleId:event.detail.circleId, challengeId:event.detail.challengeId });
+      // A personal daily-game reminder has no Circle to open: it lands on Home
+      // in challenge mode, which owns the personal daily games.
+      if (event.detail?.screen === "home") { setPlayMode("challenge"); setActive(null); }
       if (event.detail?.screen === "chat" && event.detail.playerId) {
         void supabase.from("profiles").select("*").eq("id",event.detail.playerId).maybeSingle().then(({ data }) => {
           if (data) { setActive(null);setChatReturn(null);setChatPlayer(data); }

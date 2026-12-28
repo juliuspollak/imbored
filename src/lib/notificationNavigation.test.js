@@ -24,3 +24,8 @@ test("notification navigation rejects unknown routes and missing or malformed ID
   assert.equal(notificationNavigation({ route:"daily_challenge", circleId:-1, challengeId:2 }), null);
   assert.equal(notificationNavigation({ route:"daily_challenge", circleId:1.5, challengeId:2 }), null);
 });
+
+test("a personal daily-game reminder opens the personal challenge on Home", () => {
+  assert.deepEqual(notificationNavigation({ route:"personal_challenge", challengeDate:"2026-08-24" }), { screen:"home", playMode:"challenge" });
+  assert.deepEqual(notificationNavigation({ route:"personal_challenge" }), { screen:"home", playMode:"challenge" });
+});
