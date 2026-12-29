@@ -1,3 +1,4 @@
+import BottomNavigation from "./components/BottomNavigation.jsx";
 import Page from "./components/Page.jsx";
 import PageHeader from "./components/PageHeader.jsx";
 import AccountSafety from "./AccountSafety.jsx";
@@ -434,7 +435,16 @@ function AppShell() {
       onOpenChat={(player) => { setChatReturn(null); setChatPlayer(player); }}
     />
   ) : null;
-  const withAccountMenu = (content) => <>{content}{accountMenu}</>;
+  const showPrimaryNav = accountMenu && !chatPlayer && !scoreChallenge &&
+    [null, "circles", "chats", "progress", "profile"].includes(active);
+  const withAccountMenu = (content, overlay = null) => <>
+    {content}
+    {accountMenu}
+    {showPrimaryNav && <BottomNavigation active={active} t={t}
+      badges={{ circles: sectionSignals.circles ? 1 : 0, chats: unreadMessages.total }}
+      onSelect={(id) => { if (id !== active) openAccountSection(id, id === "circles"); }} />}
+    {overlay}
+  </>;
 
   if (chatPlayer) {
     return withAccountMenu(
@@ -588,25 +598,22 @@ function AppShell() {
   }
 
   if (!active) {
-    return (
-      <>
-        <Home
-          onSelect={(id) => {
-            refetchGameConfig();
-            setActive(id);
-          }}
-          playMode={supabaseReady ? playMode : "practice"}
-          onPlayModeChange={supabaseReady ? setPlayMode : undefined}
-          players={players}
-          userId={user?.id}
-          onOpenProgress={() => setActive("progress")}
-          onOpenCircles={openCircles}
-          challengeScope={challengeScope}
-          onChallengeScopeChange={setChallengeScope}
-        />
-        {accountMenu}
-        <NotificationPermissionPrompt userId={user?.id} />
-      </>
+    return withAccountMenu(
+      <Home
+        onSelect={(id) => {
+          refetchGameConfig();
+          setActive(id);
+        }}
+        playMode={supabaseReady ? playMode : "practice"}
+        onPlayModeChange={supabaseReady ? setPlayMode : undefined}
+        players={players}
+        userId={user?.id}
+        onOpenProgress={() => setActive("progress")}
+        onOpenCircles={openCircles}
+        challengeScope={challengeScope}
+        onChallengeScopeChange={setChallengeScope}
+      />,
+      <NotificationPermissionPrompt userId={user?.id} />
     );
   }
 
